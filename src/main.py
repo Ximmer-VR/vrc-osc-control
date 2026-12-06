@@ -78,6 +78,7 @@ DEFAULT_AVATAR_CHANGE_REFRESH_DELAY_MS = 500
 DEFAULT_API_WS_RETRIES = 3
 DEFAULT_API_WS_RETRY_DELAY_SECONDS = 1
 DEFAULT_API_WS_MAX_RETRY_DELAY_SECONDS = 30
+PARAMETER_UPDATE_INTERVAL_SECONDS = 0.1
 
 OSCQUERY_SERVICE_TYPE = "_oscjson._tcp.local."
 OSC_SERVICE_TYPE = "_osc._udp.local."
@@ -1373,6 +1374,7 @@ class OscControlApp:
             active_values = dict(values)
             active_avatar_name = [avatar_name]
             resume_credentials = {"token": None, "resume_token": None}
+            last_update_times = {}
             reconnecting = False
             session_established = False
             retry_delay = settings.get(
@@ -1400,6 +1402,7 @@ class OscControlApp:
                         osc_client,
                         resume_credentials,
                         supporter_password,
+                        last_update_times,
                     )
                     if not reconnect_requested:
                         break
@@ -1466,7 +1469,10 @@ class OscControlApp:
         osc_client,
         resume_credentials,
         supporter_password=None,
+        last_update_times=None,
     ):
+        if last_update_times is None:
+            last_update_times = {}
         logger.info("Connecting to control websocket")
         websocket_connection = await _connect_control_websocket(
             settings.get("api_websocket_url", DEFAULT_API_WS_URL)
@@ -1502,34 +1508,72 @@ class OscControlApp:
             resume_credentials["resume_token"] = resume_token
             self.session_token = token
             logger.info("Control session registered successfully")
+            active_values.clear()
+            active_values.update(values)
             self.websocket_ready.set()
             self._queue_current_parameter_updates(
                 list(active_parameters.values()), values
             )
             self.root.after(0, lambda: self._session_ready(link, ignored_parameters))
 
+            loop = asyncio.get_running_loop()
+            pending_updates = {}
+            queued_events = 0
+
+            async def send_due_updates():
+                for path, value in list(pending_updates.items()):
+                    next_update = (
+                        last_update_times.get(path, float("-inf"))
+                        + PARAMETER_UPDATE_INTERVAL_SECONDS
+                    )
+                    if loop.time() < next_update:
+                        continue
+                    logger.debug("Sending update_parameter for path=%r", path)
+                    await websocket.send(
+                        json.dumps(build_parameter_update(token, path, value))
+                    )
+                    last_update_times[path] = loop.time()
+                    active_values[path] = value
+                    del pending_updates[path]
+
             while not self.session_stop.is_set():
                 try:
                     event = self.parameter_update_queue.get_nowait()
                 except queue.Empty:
+                    queued_events = 0
+                    await send_due_updates()
+                    timeout = PARAMETER_UPDATE_INTERVAL_SECONDS
+                    if pending_updates:
+                        next_update = min(
+                            last_update_times[path] + PARAMETER_UPDATE_INTERVAL_SECONDS
+                            for path in pending_updates
+                        )
+                        timeout = max(0, min(timeout, next_update - loop.time()))
                     try:
-                        message = await asyncio.wait_for(websocket.recv(), timeout=0.1)
+                        message = await asyncio.wait_for(websocket.recv(), timeout=timeout)
                     except asyncio.TimeoutError:
                         continue
-                    if self._handle_websocket_command(message, active_parameters, osc_client):
+                    command = self._handle_websocket_command(
+                        message, active_parameters, osc_client
+                    )
+                    if command is True:
                         return True
+                    if isinstance(command, tuple):
+                        path, value = command
+                        active_values[path] = value
+                        pending_updates.pop(path, None)
                 else:
+                    queued_events += 1
                     event_type = event[0]
 
                     match event_type:
                         case "update_parameter":
                             _, path, value = event
                             if path in active_parameters:
-                                logger.debug("Sending update_parameter for path=%r", path)
-                                await websocket.send(
-                                    json.dumps(build_parameter_update(token, path, value))
-                                )
-                                active_values[path] = value
+                                if value == active_values.get(path):
+                                    pending_updates.pop(path, None)
+                                else:
+                                    pending_updates[path] = value
 
                         case "add_parameters":
                             add_parameters = event[1]
@@ -1584,6 +1628,7 @@ class OscControlApp:
                             for path in paths:
                                 active_parameters.pop(path, None)
                                 active_values.pop(path, None)
+                                pending_updates.pop(path, None)
                             logger.info("Removed %s parameters from active API session", len(paths))
 
                         case "set_avatar_name":
@@ -1600,6 +1645,7 @@ class OscControlApp:
                             )
                             active_parameters.clear()
                             active_values.clear()
+                            pending_updates.clear()
                             if replacement_parameters:
                                 try:
                                     replacement_values = await asyncio.to_thread(
@@ -1654,6 +1700,10 @@ class OscControlApp:
                                 avatar_id,
                                 len(replacement_parameters),
                             )
+
+                    if queued_events >= 256 or self.parameter_update_queue.empty():
+                        await send_due_updates()
+                        queued_events = 0
 
     def _session_ready(self, link, ignored_parameters=()):
         self.share_link_var.set(link)
@@ -1749,6 +1799,7 @@ class OscControlApp:
                         return
                     self.parameter_values[parameter.path] = value
                     logger.debug("Applied remote parameter change name=%r path=%r type=%s", parameter.name, parameter.path, parameter.type)
+                    return parameter.path, value
 
                 case _:
                     logger.debug("Received unknown command type from API: %r message: %r", command_type, raw_message)

@@ -132,6 +132,10 @@ The app validates the path, name, and type against the active session, then send
 }
 ```
 
+For each parameter, local updates are limited to one every 0.1 seconds. Changes
+within that interval are coalesced, and the latest value is sent when the
+interval ends. Values unchanged from the server's current value are not sent.
+
 While the session is active, changes to the shared-parameter list are sent over the same websocket. Adding parameters uses the same parameter objects as registration, including their current values:
 
 ```json
