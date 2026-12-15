@@ -2,6 +2,7 @@
 # Licensed under the source-available proprietary terms in LICENSE.
 # Personal noncommercial use and private modifications only; see LICENSE.
 
+import argparse
 import logging
 import os
 import sys
@@ -71,14 +72,21 @@ def set_windows_app_user_model_id():
         logger.exception("Could not set Windows application identity")
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="VRChat OSC Control")
+    parser.add_argument(
+        "--auto-connect",
+        action="store_true",
+        help="Create a share session when a saved avatar with shared parameters loads",
+    )
+    args = parser.parse_args(argv)
     settings.load(SETTINGS_FILE)
     configure_logging()
     logger.info("Starting VRChat OSC Control")
     set_windows_app_user_model_id()
     root = ttk.App("VRChat OSC Control", theme=settings.get("theme", "bootstrap-dark"))
     set_application_icon(root)
-    OscControlApp(root)
+    OscControlApp(root, auto_connect=args.auto_connect)
     root.mainloop()
 
 

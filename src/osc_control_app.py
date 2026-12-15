@@ -235,6 +235,16 @@ class OscControlApp:
         else:
             logger.warning("OSCQuery returned no supported avatar parameters")
             self.status_var.set("No supported avatar parameters found in OSCQuery.")
+        if (
+            self.auto_connect
+            and self.active_avatar
+            and self.active_avatar != "Waiting for VRChat"
+            and self.parameters
+            and not (self.control_session.thread and self.control_session.thread.is_alive())
+        ):
+            self.auto_connect = False
+            logger.info("Automatically starting a control session for avatar %s", self.active_avatar)
+            self.register_session()
 
     def _filter_available(self: "OscControlApp", *_args):
         selected = self.available_list.selection()
@@ -578,6 +588,7 @@ class OscControlApp:
         if self.control_session.thread and self.control_session.thread.is_alive():
             messagebox.showinfo("Session active", "A websocket session is already running.")
             return
+        self.auto_connect = False
         logger.info("Starting session registration for %s parameters", len(self.parameters))
         parameters = list(self.parameters.values())
         avatar_id = self.active_avatar
@@ -644,8 +655,9 @@ class OscControlApp:
             session_closed=lambda: self._session_closed(),
         )
 
-    def __init__(self, root):
+    def __init__(self, root, auto_connect=False):
         self.root = root
+        self.auto_connect = auto_connect
         self.root.title(f"VRChat OSC Control {APP_VERSION}")
         self.root.geometry("960x950")
         self.root.minsize(960, 950)
