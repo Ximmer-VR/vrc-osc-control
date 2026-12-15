@@ -216,16 +216,9 @@ def build_oscquery_connection(server, query_port, properties=None, addresses=())
         if not 1 <= osc_port <= 65535:
             raise ValueError
     except ValueError:
-        logger.warning(
-            "Invalid OSC_PORT in OSCQuery service advertisement; using %s",
-            DEFAULT_OSC_SEND_PORT,
-        )
+        logger.warning("Invalid OSC_PORT in OSCQuery service advertisement; using %s", DEFAULT_OSC_SEND_PORT)
         osc_port = DEFAULT_OSC_SEND_PORT
-    return OscQueryConnection(
-        url=f"http://{url_host}:{query_port}/",
-        osc_host=osc_host,
-        osc_port=osc_port,
-    )
+    return OscQueryConnection(url=f"http://{url_host}:{query_port}/", osc_host=osc_host, osc_port=osc_port)
 
 
 def flatten_oscquery_parameters(document):
