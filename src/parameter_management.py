@@ -2,14 +2,12 @@
 # Licensed under the source-available proprietary terms in LICENSE.
 # Personal noncommercial use and private modifications only; see LICENSE.
 
-import json
 import logging
-import urllib.request
 from typing import TYPE_CHECKING
 
 from osc_core import (
     coerce_control_value, extract_oscquery_values, flatten_oscquery_parameters,
-    match_vrcfury_parameters, query_oscquery_value, vrcfury_parameter_suffix,
+    match_vrcfury_parameters, vrcfury_parameter_suffix,
 )
 
 if TYPE_CHECKING:
@@ -52,11 +50,7 @@ def _read_registration_state(self: "OscControlApp", parameters, fallback_avatar_
     avatar_id = None
     available = []
     try:
-        request = urllib.request.Request(
-            self.oscquery_url, headers={"Accept": "application/json"}
-        )
-        with urllib.request.urlopen(request, timeout=3) as response:
-            state = json.loads(response.read().decode("utf-8"))
+        state = self.osc_query.read_document(self.oscquery_url)
         available = flatten_oscquery_parameters(state)
         values.update(extract_oscquery_values(state))
         avatar_id = values.get("/avatar/change")
@@ -65,7 +59,7 @@ def _read_registration_state(self: "OscControlApp", parameters, fallback_avatar_
 
     if not isinstance(avatar_id, str) or not avatar_id:
         try:
-            avatar_id = query_oscquery_value(self.oscquery_url, "/avatar/change")
+            avatar_id = self.osc_query.read_value(self.oscquery_url, "/avatar/change")
         except Exception:
             logger.debug("Could not query current avatar ID", exc_info=True)
     if not isinstance(avatar_id, str) or not avatar_id:
@@ -81,7 +75,7 @@ def _read_registration_state(self: "OscControlApp", parameters, fallback_avatar_
     for parameter in parameters:
         if parameter.path not in values:
             try:
-                values[parameter.path] = query_oscquery_value(
+                values[parameter.path] = self.osc_query.read_value(
                     self.oscquery_url, parameter.path
                 )
             except Exception:
@@ -116,7 +110,7 @@ def _remap_vrcfury_parameters(self: "OscControlApp", parameters, values, availab
             value = discovered_values.get(replacement.path)
         if value is None:
             try:
-                value = query_oscquery_value(self.oscquery_url, replacement.path)
+                value = self.osc_query.read_value(self.oscquery_url, replacement.path)
             except (OSError, ValueError, TypeError):
                 logger.debug("Could not query matched parameter %s", replacement.path, exc_info=True)
                 continue
@@ -139,7 +133,7 @@ def _read_parameter_values(self: "OscControlApp", parameters, avatar_id=None, re
     values = {}
     for parameter in parameters:
         try:
-            value = query_oscquery_value(self.oscquery_url, parameter.path)
+            value = self.osc_query.read_value(self.oscquery_url, parameter.path)
         except Exception:
             logger.debug("Could not query current value for %s", parameter.path, exc_info=True)
             value = (
@@ -154,11 +148,7 @@ def _read_parameter_values(self: "OscControlApp", parameters, avatar_id=None, re
         for parameter in parameters
     ):
         try:
-            request = urllib.request.Request(
-                self.oscquery_url, headers={"Accept": "application/json"}
-            )
-            with urllib.request.urlopen(request, timeout=3) as response:
-                state = json.loads(response.read().decode("utf-8"))
+            state = self.osc_query.read_document(self.oscquery_url)
             discovered_values = extract_oscquery_values(state)
             current_avatar = discovered_values.get("/avatar/change")
             if avatar_id and current_avatar and avatar_id != current_avatar:

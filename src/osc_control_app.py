@@ -7,11 +7,9 @@ from __future__ import annotations
 import json
 import logging
 import math
-import threading
 import webbrowser
 from tkinter import END, LEFT, BooleanVar, StringVar, messagebox
 from tkinter import BOTH, RIGHT, VERTICAL, X, Y
-import urllib.request
 
 import ttkbootstrap as ttk
 
@@ -21,7 +19,9 @@ from osc_core import (
     SUPPORTED_TYPES, Parameter, UnsupportedProtocolVersion, filter_oscquery_parameters, load_avatar_name,
     load_shared_parameters, save_shared_parameters,
 )
-from osc_services import OscListener, OscQueryAdvertisement, OscSender, OSCQUERY_SERVICE_TYPE, OSC_SERVICE_NAME, build_oscquery_connection, flatten_oscquery_parameters, extract_oscquery_values, query_oscquery_value
+from osc_services import (
+    OscListener, OscQueryAdvertisement, OscQueryClient, OscQueryDiscovery, OscSender,
+)
 from parameter_management import ParameterManager
 from settings import settings
 
@@ -102,12 +102,17 @@ class OscControlApp:
             logger.warning("Ignored /avatar/change message without a string avatar ID")
             return
         logger.debug("VRChat avatar changed")
+        if avatar_id and avatar_id != self.active_avatar:
+            self.osc_query.invalidate()
         self.root.after(0, lambda: self._set_active_avatar(avatar_id))
 
     def refresh_parameters(self):
         logger.info("Refreshing avatar parameters from %s", self.oscquery_url)
         self.status_var.set("Reading avatar parameters from VRChat OSCQuery...")
-        threading.Thread(target=self._load_parameters, daemon=True).start()
+        self.osc_query.refresh(self.oscquery_url)
+
+    def _parameter_refresh_failed(self, error):
+        self.status_var.set(f"OSCQuery unavailable; add a parameter manually. ({error})")
 
     def _start_osc_listener(self):
         try:
@@ -131,112 +136,10 @@ class OscControlApp:
     def _update_oscquery_endpoints(self):
         self.osc_advertisement.update_endpoints(self.parameters.values())
 
-    def _start_service_discovery(self):
-        threading.Thread(target=self._discover_oscquery_service, daemon=True).start()
-
-    def _discover_oscquery_service(self):
-        zeroconf_instance = None
-        browser = None
-        try:
-            from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
-
-            app = self
-
-            class OscQueryListener(ServiceListener):
-                def add_service(self, zeroconf, service_type, name):
-                    self.update_service(zeroconf, service_type, name)
-
-                def update_service(self, zeroconf, service_type, name):
-                    if app.discovery_stop.is_set():
-                        return
-                    if name.startswith(f"{OSC_SERVICE_NAME}."):
-                        return
-                    service_info = zeroconf.get_service_info(service_type, name, timeout=3000)
-                    if service_info is None:
-                        logger.warning("Could not resolve OSCQuery service %s", name)
-                        return
-                    try:
-                        connection = build_oscquery_connection(
-                            service_info.server,
-                            service_info.port,
-                            service_info.properties,
-                            service_info.parsed_addresses(),
-                        )
-                    except (TypeError, ValueError) as error:
-                        logger.exception("Invalid OSCQuery service advertisement for %s", name)
-                        app.root.after(
-                            0,
-                            lambda error=error: app.status_var.set(
-                                f"Invalid VRChat OSCQuery advertisement: {error}"
-                            ),
-                        )
-                        return
-                    logger.info("Discovered OSCQuery service %s at %s", name, connection.url)
-                    if name.lower().startswith("vrchat-client"):       #TODO: regex fit vrchat service name 'VRChat-Client-000000._oscjson._tcp.local.'
-                        app.root.after(0, lambda: app._apply_discovered_connection(connection))
-
-                def remove_service(self, _zeroconf, _service_type, name):
-                    logger.info("OSCQuery service removed: %s", name)
-
-            zeroconf_instance = Zeroconf()
-            if self.discovery_stop.is_set():
-                return
-            self.osc_advertisement.register(zeroconf_instance)
-            if self.discovery_stop.is_set():
-                return
-            browser = ServiceBrowser(zeroconf_instance, OSCQUERY_SERVICE_TYPE, OscQueryListener())
-            with self.discovery_lock:
-                if self.discovery_stop.is_set():
-                    return
-                self.zeroconf = zeroconf_instance
-                self.service_browser = browser
-                zeroconf_instance = None
-                browser = None
-            logger.info("Searching for VRChat OSCQuery services (%s)", OSCQUERY_SERVICE_TYPE)
-        except Exception:
-            logger.exception("Could not start OSCQuery service discovery")
-            if not self.discovery_stop.is_set():
-                self.root.after(
-                    0,
-                    lambda: self.status_var.set(
-                        "OSCQuery discovery unavailable; using configured connection defaults."
-                    ),
-                )
-        finally:
-            if browser is not None:
-                browser.cancel()
-            if zeroconf_instance is not None:
-                self.osc_advertisement.close()
-                zeroconf_instance.close()
-
-    def _load_parameters(self: "OscControlApp"):
-        try:
-            logger.debug("Loading OSCQuery parameters from %s", self.oscquery_url)
-            request = urllib.request.Request(self.oscquery_url, headers={"Accept": "application/json"})
-            with urllib.request.urlopen(request, timeout=3) as response:
-                document = json.loads(response.read().decode("utf-8"))
-            parameters = flatten_oscquery_parameters(document)
-            values = extract_oscquery_values(document)
-            avatar_id = values.get("/avatar/change")
-            if not isinstance(avatar_id, str) or not avatar_id:
-                try:
-                    avatar_id = query_oscquery_value(self.oscquery_url, "/avatar/change")
-                except Exception:
-                    logger.debug("OSCQuery did not return the current avatar ID", exc_info=True)
-        except Exception as error:
-            logger.exception("OSCQuery parameter discovery failed")
-            self.root.after(
-                0,
-                lambda error=error: self.status_var.set(
-                    f"OSCQuery unavailable; add a parameter manually. ({error})"
-                ),
-            )
-            return
-        self.root.after(0, lambda: self._show_available(parameters, values, avatar_id))
-
     def _set_active_avatar(self: "OscControlApp", avatar_id):
         if not isinstance(avatar_id, str) or not avatar_id or avatar_id == self.active_avatar:
             return
+        self.osc_query.invalidate()
         previous_avatar = self.active_avatar
         self.active_avatar = avatar_id
         self.avatar_var.set(avatar_id)
@@ -803,8 +706,6 @@ class OscControlApp:
         self.osc_send_host = settings.get("osc_send_host")
         self.osc_send_port = settings.get("osc_send_port")
         self.osc_sender = OscSender()
-        self.discovery_stop = threading.Event()
-        self.discovery_lock = threading.Lock()
         self.osc_listener = OscListener(
             settings.get("osc_receive_host", "127.0.0.1"),
             settings.get("osc_receive_port", 0),
@@ -813,8 +714,17 @@ class OscControlApp:
         self.osc_advertisement = OscQueryAdvertisement(
             self.osc_listener, lambda message: self.root.after(0, lambda: self.status_var.set(message))
         )
-        self.zeroconf = None
-        self.service_browser = None
+        self.osc_query = OscQueryClient(
+            dispatch=lambda callback: self.root.after(0, callback),
+            on_parameters=self._show_available,
+            on_error=self._parameter_refresh_failed,
+        )
+        self.osc_discovery = OscQueryDiscovery(
+            self.osc_advertisement,
+            dispatch=lambda callback: self.root.after(0, callback),
+            on_connection=self._apply_discovered_connection,
+            on_status=lambda message: self.status_var.set(message),
+        )
 
         self.avatar_var = StringVar(value=self.active_avatar)
         self.avatar_name_var = StringVar()
@@ -834,7 +744,7 @@ class OscControlApp:
 
         self._build_ui()
         self._start_osc_listener()
-        self._start_service_discovery()
+        self.osc_discovery.start()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_ui(self):
@@ -982,17 +892,8 @@ class OscControlApp:
     def close(self):
         logger.info("Shutting down desktop client")
         self.control_session.stop()
-        with self.discovery_lock:
-            self.discovery_stop.set()
-            service_browser = self.service_browser
-            zeroconf = self.zeroconf
-            self.service_browser = None
-            self.zeroconf = None
-        if service_browser:
-            service_browser.cancel()
-        self.osc_advertisement.close()
-        if zeroconf:
-            zeroconf.close()
+        self.osc_query.close()
+        self.osc_discovery.close()
         self.osc_listener.close()
         self.osc_sender.close()
         self.root.destroy()

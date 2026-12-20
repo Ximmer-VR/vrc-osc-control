@@ -7,11 +7,9 @@ import json
 import logging
 import math
 import re
-import urllib.request
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
-from urllib.parse import quote
 
 
 DEFAULT_OSC_SEND_HOST = "127.0.0.1"
@@ -292,13 +290,6 @@ def extract_oscquery_values(document):
 
     visit(document, "/")
     return values
-
-
-def query_oscquery_value(base_url, path, timeout=2):
-    url = f"{base_url.rstrip('/')}{quote(path, safe='/')}?VALUE"
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return oscquery_value(json.loads(response.read().decode("utf-8")))
 
 
 def serialize_parameters(parameters, values):

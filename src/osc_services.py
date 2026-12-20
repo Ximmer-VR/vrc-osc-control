@@ -8,9 +8,9 @@ import logging
 import os
 import socket
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import ThreadingOSCUDPServer
@@ -18,16 +18,81 @@ from pythonosc.udp_client import SimpleUDPClient
 
 from osc_core import (
     build_oscquery_connection, build_oscquery_host_info, build_oscquery_tree,
-    extract_oscquery_values, flatten_oscquery_parameters, query_oscquery_value,
+    extract_oscquery_values, flatten_oscquery_parameters, oscquery_value,
 )
-
-if TYPE_CHECKING:
-    from osc_control_app import OscControlApp
 
 OSCQUERY_SERVICE_TYPE = "_oscjson._tcp.local."
 OSC_SERVICE_TYPE = "_osc._udp.local."
 OSC_SERVICE_NAME = "VRChat OSC Control"
 logger = logging.getLogger("osccontrol")
+
+
+class OscQueryClient:
+    def __init__(self, dispatch, on_parameters, on_error):
+        self._dispatch = dispatch
+        self._on_parameters = on_parameters
+        self._on_error = on_error
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._closed = False
+
+    def read_document(self, url):
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def read_value(self, url, path):
+        url = f"{url.rstrip('/')}{quote(path, safe='/')}?VALUE"
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=2) as response:
+            return oscquery_value(json.loads(response.read().decode("utf-8")))
+
+    def refresh(self, url):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("OSCQuery client is closed")
+            self._generation += 1
+            generation = self._generation
+        threading.Thread(target=self._refresh, args=(url, generation), daemon=True).start()
+
+    def invalidate(self):
+        with self._lock:
+            self._generation += 1
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            self._generation += 1
+
+    def _deliver(self, generation, callback, *args):
+        with self._lock:
+            if self._closed or generation != self._generation:
+                return
+        callback(*args)
+
+    def _refresh(self, url, generation):
+        try:
+            logger.debug("Loading OSCQuery parameters from %s", url)
+            document = self.read_document(url)
+            parameters = flatten_oscquery_parameters(document)
+            values = extract_oscquery_values(document)
+            avatar_id = values.get("/avatar/change")
+            if not isinstance(avatar_id, str) or not avatar_id:
+                try:
+                    avatar_id = self.read_value(url, "/avatar/change")
+                except Exception:
+                    logger.debug("OSCQuery did not return the current avatar ID", exc_info=True)
+        except Exception as error:
+            logger.exception("OSCQuery parameter discovery failed")
+            callback = lambda error=error: self._deliver(generation, self._on_error, error)
+        else:
+            callback = lambda: self._deliver(
+                generation, self._on_parameters, parameters, values, avatar_id
+            )
+        with self._lock:
+            if self._closed or generation != self._generation:
+                return
+        self._dispatch(callback)
 
 
 class OscSender:
@@ -235,3 +300,113 @@ class OscQueryAdvertisement:
                 self.http_server.shutdown()
                 self.http_server.server_close()
                 self.http_server = None
+
+
+class OscQueryDiscovery:
+    def __init__(self, advertisement, dispatch, on_connection, on_status):
+        self._advertisement = advertisement
+        self._dispatch = dispatch
+        self._on_connection = on_connection
+        self._on_status = on_status
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._started = False
+        self._zeroconf = None
+        self._browser = None
+
+    def start(self):
+        with self._lock:
+            if self._started or self._stop.is_set():
+                raise RuntimeError("OSCQuery discovery has already been started or closed")
+            self._started = True
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _notify(self, callback, value):
+        if self._stop.is_set():
+            return
+
+        def deliver():
+            if not self._stop.is_set():
+                callback(value)
+
+        self._dispatch(deliver)
+
+    def _run(self):
+        zeroconf_instance = None
+        browser = None
+        try:
+            from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
+
+            discovery = self
+
+            class OscQueryListener(ServiceListener):
+                def add_service(self, zeroconf, service_type, name):
+                    self.update_service(zeroconf, service_type, name)
+
+                def update_service(self, zeroconf, service_type, name):
+                    if discovery._stop.is_set() or name.startswith(f"{OSC_SERVICE_NAME}."):
+                        return
+                    service_info = zeroconf.get_service_info(service_type, name, timeout=3000)
+                    if service_info is None:
+                        logger.warning("Could not resolve OSCQuery service %s", name)
+                        return
+                    try:
+                        connection = build_oscquery_connection(
+                            service_info.server,
+                            service_info.port,
+                            service_info.properties,
+                            service_info.parsed_addresses(),
+                        )
+                    except (TypeError, ValueError) as error:
+                        logger.exception("Invalid OSCQuery service advertisement for %s", name)
+                        discovery._notify(
+                            discovery._on_status, f"Invalid VRChat OSCQuery advertisement: {error}"
+                        )
+                        return
+                    logger.info("Discovered OSCQuery service %s at %s", name, connection.url)
+                    if name.lower().startswith("vrchat-client"):
+                        discovery._notify(discovery._on_connection, connection)
+
+                def remove_service(self, _zeroconf, _service_type, name):
+                    logger.info("OSCQuery service removed: %s", name)
+
+            zeroconf_instance = Zeroconf()
+            if self._stop.is_set():
+                return
+            self._advertisement.register(zeroconf_instance)
+            if self._stop.is_set():
+                return
+            browser = ServiceBrowser(zeroconf_instance, OSCQUERY_SERVICE_TYPE, OscQueryListener())
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                self._zeroconf = zeroconf_instance
+                self._browser = browser
+                zeroconf_instance = None
+                browser = None
+            logger.info("Searching for VRChat OSCQuery services (%s)", OSCQUERY_SERVICE_TYPE)
+        except Exception:
+            logger.exception("Could not start OSCQuery service discovery")
+            self._notify(
+                self._on_status,
+                "OSCQuery discovery unavailable; using configured connection defaults.",
+            )
+        finally:
+            if browser is not None:
+                browser.cancel()
+            if zeroconf_instance is not None:
+                self._advertisement.close()
+                zeroconf_instance.close()
+
+    def close(self):
+        with self._lock:
+            self._stop.set()
+            browser = self._browser
+            zeroconf_instance = self._zeroconf
+            self._browser = None
+            self._zeroconf = None
+        if browser is not None:
+            browser.cancel()
+        self._advertisement.close()
+        if zeroconf_instance is not None:
+            zeroconf_instance.close()
