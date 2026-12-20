@@ -29,6 +29,7 @@ class Parameter:
     max: int | float | None = None
     slider: bool = False
     category: str | None = None
+    button: bool = False
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,7 @@ def load_shared_parameters(file_path, avatar_id):
         except ValueError:
             continue
         slider = entry.get("slider", False)
+        button = entry.get("button", False)
         category = entry.get("category")
         if category is not None and not isinstance(category, str):
             logger.warning("Ignoring invalid category for saved parameter %s", path)
@@ -134,6 +136,8 @@ def load_shared_parameters(file_path, avatar_id):
             (minimum is not None and maximum is not None and minimum >= maximum)
             or not isinstance(slider, bool)
             or (parameter_type != "int" and slider)
+            or not isinstance(button, bool)
+            or (parameter_type != "bool" and button)
         ):
             continue
         parameter = Parameter(
@@ -144,6 +148,7 @@ def load_shared_parameters(file_path, avatar_id):
             max=maximum,
             slider=slider,
             category=category,
+            button=button,
         )
         parameters.append(parameter)
         paths.add(path)
@@ -336,6 +341,8 @@ def _serialize_parameter_definition(parameter):
         definition["max"] = parameter.max
     if parameter.type == "int" and parameter.slider:
         definition["slider"] = True
+    if parameter.type == "bool" and parameter.button:
+        definition["button"] = True
     if parameter.category and parameter.category.strip():
         definition["category"] = parameter.category.strip()
     return definition

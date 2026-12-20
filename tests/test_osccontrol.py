@@ -510,6 +510,39 @@ class OscQueryTests(unittest.TestCase):
 
             self.assertEqual(load_shared_parameters(file_path, "avtr_options"), parameters)
 
+    def test_bool_button_round_trips_and_is_sent_only_when_enabled(self):
+        button = Parameter("/avatar/parameters/Button", "Button", "bool", button=True)
+        toggle = Parameter("/avatar/parameters/Toggle", "Toggle", "bool")
+        values = {button.path: False, toggle.path: True}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "shared.json"
+            save_shared_parameters(path, "avatar", [button, toggle])
+            saved = json.loads(path.read_text(encoding="utf-8"))["avatar"]["parameters"]
+            self.assertIs(saved[0]["button"], True)
+            self.assertNotIn("button", saved[1])
+            self.assertEqual(load_shared_parameters(path, "avatar"), [button, toggle])
+
+        for payload in (
+            build_registration_payload("", [button, toggle], values),
+            build_add_parameters("token", [button, toggle], values),
+        ):
+            self.assertIs(payload["parameters"][0]["button"], True)
+            self.assertNotIn("button", payload["parameters"][1])
+
+    def test_saved_button_must_be_boolean_and_apply_only_to_bool_parameters(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "shared.json"
+            entries = [
+                {"path": "/avatar/parameters/Valid", "name": "Valid", "type": "bool", "button": False},
+                {"path": "/avatar/parameters/Bad", "name": "Bad", "type": "bool", "button": "true"},
+                {"path": "/avatar/parameters/Int", "name": "Int", "type": "int", "button": True},
+            ]
+            path.write_text(json.dumps({"avatar": {"parameters": entries}}), encoding="utf-8")
+            self.assertEqual(
+                load_shared_parameters(path, "avatar"),
+                [Parameter("/avatar/parameters/Valid", "Valid", "bool")],
+            )
+
     def test_legacy_parameter_definitions_use_api_default_ranges(self):
         with TemporaryDirectory() as directory:
             file_path = Path(directory) / "shared.json"

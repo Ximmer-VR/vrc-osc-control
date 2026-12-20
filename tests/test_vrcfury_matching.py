@@ -66,6 +66,11 @@ class VrcfuryMatchingTests(unittest.TestCase):
         expected = Parameter(HASHED, "Bottom", "int", min=1, max=3, slider=True)
         self.assertEqual(match_vrcfury_parameters([parameter], [(HASHED, "int")]), {OLD: expected})
 
+    def test_bool_button_option_is_preserved(self):
+        parameter = Parameter(OLD, "Bottom", "bool", button=True)
+        expected = Parameter(HASHED, "Bottom", "bool", button=True)
+        self.assertEqual(match_vrcfury_parameters([parameter], [(HASHED, "bool")]), {OLD: expected})
+
     def test_registration_remaps_and_persists_actual_path(self):
         parameter = Parameter(LEGACY, "Bottom", "bool")
         app = osc_control_app.OscControlApp.__new__(osc_control_app.OscControlApp)

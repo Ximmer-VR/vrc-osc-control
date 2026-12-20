@@ -49,7 +49,7 @@ class ParameterEditingTests(unittest.TestCase):
         app._persist_current_shared_parameters = Mock()
         for name in (
             "path_var", "custom_name_var", "type_var", "category_var",
-            "minimum_var", "maximum_var", "slider_var", "avatar_name_var",
+            "minimum_var", "maximum_var", "slider_var", "button_var", "avatar_name_var",
         ):
             setattr(app, name, Variable())
         return app
@@ -134,6 +134,40 @@ class ParameterEditingTests(unittest.TestCase):
         self.assertEqual(app.parameter_manager.parameters[parameter.path], Parameter(parameter.path, "A", "bool"))
         self.assertNotIn(parameter.path, app.parameter_manager.values)
 
+    def test_bool_button_can_be_added_edited_and_cleared_on_type_change(self):
+        app = self.make_app()
+        app.button_var.set(True)
+        app._add_parameter("/avatar/parameters/A", "A", "bool")
+        button = Parameter("/avatar/parameters/A", "A", "bool", button=True)
+        self.assertEqual(app.parameter_manager.parameters[button.path], button)
+        app.button_var.set(False)
+        self.select(app, button)
+        self.assertTrue(app.button_var.get())
+
+        app.type_var.set("string")
+        app.add_manual()
+        self.assertEqual(
+            app.parameter_manager.parameters[button.path],
+            Parameter(button.path, "A", "string"),
+        )
+        self.assertFalse(app.button_var.get())
+
+    def test_button_checkbox_is_visible_only_for_bool(self):
+        app = self.make_app()
+        app.minimum_label = Mock()
+        app.minimum_entry = Mock()
+        app.maximum_label = Mock()
+        app.maximum_entry = Mock()
+        app.slider_checkbutton = Mock()
+        app.button_checkbutton = Mock()
+        app.type_var.set("bool")
+        app._update_parameter_options()
+        app.button_checkbutton.pack.assert_called_once()
+        app.type_var.set("int")
+        app._update_parameter_options()
+        self.assertEqual(app.button_checkbutton.pack.call_count, 1)
+        app.slider_checkbutton.pack.assert_called_once()
+
     def test_selecting_available_parameter_exits_edit_mode(self):
         app = self.make_app()
         parameter = Parameter("/avatar/parameters/A", "A", "bool")
@@ -201,7 +235,7 @@ class EditSessionTests(unittest.IsolatedAsyncioTestCase):
         app.root = Mock()
         app._report_ignored_parameters = Mock()
         old = Parameter("/avatar/parameters/A", "Old", "bool")
-        updated = Parameter(old.path, "New", "bool", category="Outfits")
+        updated = Parameter(old.path, "New", "bool", category="Outfits", button=True)
         app._read_parameter_values = Mock(return_value={updated.path: True})
         app.control_session.updates.put(("replace_parameters", "avatar", [updated], "Avatar"))
         websocket = AsyncMock()
@@ -235,6 +269,7 @@ class EditSessionTests(unittest.IsolatedAsyncioTestCase):
                          ["register", "clear_parameters", "set_avatar_name", "add_parameters"])
         self.assertEqual(messages[-1]["parameters"][0]["name"], "New")
         self.assertEqual(messages[-1]["parameters"][0]["category"], "Outfits")
+        self.assertIs(messages[-1]["parameters"][0]["button"], True)
         self.assertEqual(active, {updated.path: updated})
 
 

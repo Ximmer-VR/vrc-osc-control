@@ -131,7 +131,7 @@ Float and int parameter definitions may include `min` and `max` bounds. When omi
 }
 ```
 
-The desktop app provides optional min/max fields for float and int parameters and a slider checkbox for ints. Empty bounds are omitted from registration so the API defaults apply. A nonblank category is sent as the parameter's `category` string in both registration and `add_parameters` messages; blank categories are omitted.
+The desktop app provides optional min/max fields for float and int parameters, a slider checkbox for ints, and a Button checkbox for bools. Checked buttons are saved and sent as `"button": true` in registration and `add_parameters` messages, indicating that the backend should turn the parameter off on release. Unchecked options are omitted. Empty bounds are omitted from registration so the API defaults apply. A nonblank category is sent as the parameter's `category` string in both registration and `add_parameters` messages; blank categories are omitted.
 
 The app puts the API-provided URL in the control session link and uses the token for subsequent updates. If the response omits `url`, the app falls back to the configured `control_url_template`. The app expects remote changes in this format:
 

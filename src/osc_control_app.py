@@ -72,6 +72,7 @@ class OscControlApp:
     maximum_label: ttk.Label
     maximum_entry: ttk.Entry
     slider_checkbutton: ttk.Checkbutton
+    button_checkbutton: ttk.Checkbutton
     move_up_button: ttk.Button
     move_down_button: ttk.Button
     register_button: ttk.Button
@@ -310,6 +311,7 @@ class OscControlApp:
         self.minimum_var.set("" if parameter.min is None else str(parameter.min))
         self.maximum_var.set("" if parameter.max is None else str(parameter.max))
         self.slider_var.set(parameter.slider)
+        self.button_var.set(parameter.button)
         self.add_parameter_button.configure(text="Update")
 
     def _cancel_parameter_edit(self: "OscControlApp"):
@@ -323,6 +325,7 @@ class OscControlApp:
         self.minimum_var.set("")
         self.maximum_var.set("")
         self.slider_var.set(False)
+        self.button_var.set(False)
         self._update_parameter_move_buttons()
 
     def add_manual(self: "OscControlApp"):
@@ -335,6 +338,7 @@ class OscControlApp:
         self.maximum_label.pack_forget()
         self.maximum_entry.pack_forget()
         self.slider_checkbutton.pack_forget()
+        self.button_checkbutton.pack_forget()
         if parameter_type in ("int", "float"):
             self.minimum_label.configure(text="Min (0)")
             self.maximum_label.configure(text="Max (255)" if parameter_type == "int" else "Max (1)")
@@ -344,8 +348,12 @@ class OscControlApp:
             self.maximum_entry.pack(side=LEFT, padx=(4, 12))
         if parameter_type == "int":
             self.slider_checkbutton.pack(side=LEFT)
+        elif parameter_type == "bool":
+            self.button_checkbutton.pack(side=LEFT)
 
     def _read_parameter_options(self: "OscControlApp", parameter_type):
+        if parameter_type == "bool":
+            return {"min": None, "max": None, "slider": False, "button": self.button_var.get()}
         if parameter_type not in ("int", "float"):
             return {"min": None, "max": None, "slider": False}
         minimum_text = self.minimum_var.get().strip()
@@ -704,6 +712,7 @@ class OscControlApp:
         self.minimum_var = StringVar()
         self.maximum_var = StringVar()
         self.slider_var = BooleanVar(value=False)
+        self.button_var = BooleanVar(value=False)
         self.share_link_var = StringVar()
         self.supporter_key_var = StringVar(value=settings.get("supporter_key"))
         self.supporter_password_var = StringVar()
@@ -787,6 +796,7 @@ class OscControlApp:
         self.maximum_label = ttk.Label(options_row, text="Max")
         self.maximum_entry = ttk.Entry(options_row, textvariable=self.maximum_var, width=10)
         self.slider_checkbutton = ttk.Checkbutton(options_row, text="Use slider", variable=self.slider_var)
+        self.button_checkbutton = ttk.Checkbutton(options_row, text="Button (turns off on release)", variable=self.button_var)
         self.type_var.trace_add("write", self._update_parameter_options)
         self._update_parameter_options()
 
