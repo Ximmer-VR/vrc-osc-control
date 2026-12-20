@@ -16,12 +16,47 @@ In PowerShell from the project folder:
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-python osccontrol.py
+python .\src\main.py
 ```
 
 The app uses `resource/icon.ico` for its window icon.
 
+To create a share session automatically once VRChat responds and an avatar with
+saved shared parameters loads, launch with `--auto-connect`:
+
+```powershell
+python .\src\main.py --auto-connect
+```
+
+The same flag works with the built executable. Auto-connect attempts registration
+once per launch; ending a session does not automatically start another one.
+
 The interface follows the Windows light/dark appearance setting and updates while the app is running. The theme preference is detected automatically; no settings-file changes are needed.
+
+The entry point is `src/main.py`, and `OscControlApp` lives in
+`src/osc_control_app.py`. OSC services, parameter management, and websocket
+sessions live in `src/osc_services.py`, `src/parameter_management.py`, and
+`src/control_session.py` respectively. `OscControlApp` coordinates the services
+and handles UI callbacks. Protocol helpers remain in `src/osc_core.py`.
+The OSC services own discovery, OSCQuery reads, the UDP listener, and the
+advertised OSC/OSCQuery endpoints. The app coordinates their callbacks.
+`ParameterManager` owns the active avatar, saved and discovered parameters,
+value cache, persistence, and parameter remapping. `Settings` in
+`src/settings.py` manages the shared settings file. `ControlSession` owns the
+session lifecycle, queue, connection state, websocket worker, and protocol
+handling. It reports remote changes through a callback; `OscSender` sends them
+to VRChat.
+
+## Tests
+
+Install the development dependencies and run the test suite:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest
+```
+
+Existing unittest-style tests are collected by pytest.
 
 ## VRChat Connection
 
