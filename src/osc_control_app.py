@@ -21,7 +21,7 @@ from osc_core import (
     SUPPORTED_TYPES, Parameter, UnsupportedProtocolVersion, filter_oscquery_parameters, load_avatar_name,
     load_shared_parameters, save_shared_parameters,
 )
-from osc_services import OscListener, OscQueryAdvertisement, OSCQUERY_SERVICE_TYPE, OSC_SERVICE_NAME, build_oscquery_connection, flatten_oscquery_parameters, extract_oscquery_values, query_oscquery_value
+from osc_services import OscListener, OscQueryAdvertisement, OscSender, OSCQUERY_SERVICE_TYPE, OSC_SERVICE_NAME, build_oscquery_connection, flatten_oscquery_parameters, extract_oscquery_values, query_oscquery_value
 from parameter_management import ParameterManager
 from settings import settings
 
@@ -68,10 +68,6 @@ class OscControlApp:
         _read_registration_state,
         _remap_vrcfury_parameters,
         _read_parameter_values,
-    )
-    from control_session import (
-        _run_websocket_connection,
-        _handle_websocket_command,
     )
 
     available_list: ttk.Treeview
@@ -127,6 +123,10 @@ class OscControlApp:
             return
         if self.control_session.ready.is_set():
             self.control_session.updates.put(("update_parameter", address, value))
+
+    def _apply_remote_parameter(self, parameter, value):
+        self.osc_sender.send(self.osc_send_host, self.osc_send_port, parameter.path, value)
+        self.parameter_manager.values[parameter.path] = value
 
     def _update_oscquery_endpoints(self):
         self.osc_advertisement.update_endpoints(self.parameters.values())
@@ -752,13 +752,14 @@ class OscControlApp:
 
     def _create_control_session(self):
         return ControlSession(
-            get_osc_destination=lambda: (self.osc_send_host, self.osc_send_port),
             read_registration_state=lambda *args: self._read_registration_state(*args),
             read_parameter_values=lambda *args: self._read_parameter_values(*args),
             report_ignored_parameters=lambda *args: self._report_ignored_parameters(*args),
-            run_websocket_connection=lambda *args: self._run_websocket_connection(*args),
+            get_parameter_values=lambda: self.parameter_manager.values,
+            apply_remote_parameter=lambda parameter, value: self._apply_remote_parameter(parameter, value),
             dispatch=lambda callback: self.root.after(0, callback),
             set_status=lambda message: self.status_var.set(message),
+            session_ready=lambda link, ignored: self._session_ready(link, ignored),
             session_failed=lambda error: self._session_failed(error),
             session_closed=lambda: self._session_closed(),
         )
@@ -801,6 +802,7 @@ class OscControlApp:
         self.oscquery_url = settings.get("oscquery_url")
         self.osc_send_host = settings.get("osc_send_host")
         self.osc_send_port = settings.get("osc_send_port")
+        self.osc_sender = OscSender()
         self.discovery_stop = threading.Event()
         self.discovery_lock = threading.Lock()
         self.osc_listener = OscListener(
@@ -992,4 +994,5 @@ class OscControlApp:
         if zeroconf:
             zeroconf.close()
         self.osc_listener.close()
+        self.osc_sender.close()
         self.root.destroy()

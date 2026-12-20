@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 from pythonosc.dispatcher import Dispatcher
 from pythonosc.osc_server import ThreadingOSCUDPServer
+from pythonosc.udp_client import SimpleUDPClient
 
 from osc_core import (
     build_oscquery_connection, build_oscquery_host_info, build_oscquery_tree,
@@ -27,6 +28,34 @@ OSCQUERY_SERVICE_TYPE = "_oscjson._tcp.local."
 OSC_SERVICE_TYPE = "_osc._udp.local."
 OSC_SERVICE_NAME = "VRChat OSC Control"
 logger = logging.getLogger("osccontrol")
+
+
+class OscSender:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._client = None
+        self._destination = None
+        self._closed = False
+
+    def send(self, host, port, path, value):
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("OSC sender is closed")
+            destination = (host, port)
+            if self._client is None or destination != self._destination:
+                client = SimpleUDPClient(host, port)
+                if self._client is not None:
+                    self._client.close()
+                self._client = client
+                self._destination = destination
+            self._client.send_message(path, value)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            if self._client is not None:
+                self._client.close()
+                self._client = None
 
 
 class OscListener:
