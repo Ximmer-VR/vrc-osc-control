@@ -9,11 +9,10 @@ import queue
 import threading
 from collections.abc import Callable
 from settings import settings
-from app_config import SHARED_PARAMETERS_FILE
 from osc_core import (
     InstanceDraining, Parameter, build_add_parameters,
     build_clear_parameters, build_parameter_update, build_registration_payload,
-    build_remove_parameters, build_set_avatar_name, load_avatar_name,
+    build_remove_parameters, build_set_avatar_name,
     parse_parameter_changed, registration_resume_token_from_acknowledgement,
     registration_token_from_acknowledgement, registration_url_from_acknowledgement,
 )
@@ -31,13 +30,14 @@ class ControlSession:
         self, *,
         read_registration_state: Callable[[list[Parameter], str], tuple[str, dict[str, object]]],
         read_parameter_values: Callable[[list[Parameter], str | None, bool], dict[str, object]],
-        report_ignored_parameters, get_parameter_values, apply_remote_parameter,
+        report_ignored_parameters, get_parameter_values, read_avatar_name, apply_remote_parameter,
         dispatch, set_status, session_ready, session_failed, session_closed,
     ):
         self._read_registration_state = read_registration_state
         self._read_parameter_values = read_parameter_values
         self._report_ignored_parameters = report_ignored_parameters
         self._get_parameter_values = get_parameter_values
+        self._read_avatar_name = read_avatar_name
         self._apply_remote_parameter = apply_remote_parameter
         self._dispatch = dispatch
         self._set_status = set_status
@@ -89,7 +89,7 @@ class ControlSession:
             ignored_parameters = [parameter for parameter in parameters if parameter.path not in values]
             self._report_ignored_parameters(ignored_parameters, avatar_id)
             parameters = [parameter for parameter in parameters if parameter.path in values]
-            avatar_name = load_avatar_name(SHARED_PARAMETERS_FILE, avatar_id)
+            avatar_name = self._read_avatar_name(avatar_id)
             logger.info("Registering %s parameters for avatar %s", len(parameters), avatar_id)
             active_parameters = {
                 parameter.path: parameter for parameter in parameters

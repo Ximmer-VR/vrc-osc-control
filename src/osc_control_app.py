@@ -13,16 +13,15 @@ from tkinter import BOTH, RIGHT, VERTICAL, X, Y
 
 import ttkbootstrap as ttk
 
-from app_config import DEFAULT_AVATAR_CHANGE_REFRESH_DELAY_MS, SHARED_PARAMETERS_FILE
+from app_config import DEFAULT_AVATAR_CHANGE_REFRESH_DELAY_MS
 from control_session import ControlSession
 from osc_core import (
-    SUPPORTED_TYPES, Parameter, UnsupportedProtocolVersion, filter_oscquery_parameters, load_avatar_name,
-    load_shared_parameters, save_shared_parameters,
+    SUPPORTED_TYPES, Parameter, UnsupportedProtocolVersion, filter_oscquery_parameters,
 )
 from osc_services import (
     OscListener, OscQueryAdvertisement, OscQueryClient, OscQueryDiscovery, OscSender,
 )
-from parameter_management import ParameterManager
+from parameter_management import ParameterManager, WAITING_FOR_VRCHAT
 from settings import settings
 
 APP_VERSION = "development"
@@ -64,12 +63,6 @@ logger = logging.getLogger("osccontrol")
 
 
 class OscControlApp:
-    from parameter_management import (
-        _read_registration_state,
-        _remap_vrcfury_parameters,
-        _read_parameter_values,
-    )
-
     available_list: ttk.Treeview
     registered_list: ttk.Treeview
     category_combo: ttk.Combobox
@@ -102,7 +95,7 @@ class OscControlApp:
             logger.warning("Ignored /avatar/change message without a string avatar ID")
             return
         logger.debug("VRChat avatar changed")
-        if avatar_id and avatar_id != self.active_avatar:
+        if avatar_id and avatar_id != self.parameter_manager.active_avatar:
             self.osc_query.invalidate()
         self.root.after(0, lambda: self._set_active_avatar(avatar_id))
 
@@ -123,7 +116,7 @@ class OscControlApp:
             return
 
     def _on_osc_parameter(self, address, *args):
-        value = self.parameter_manager.update_from_osc(self.parameters, address, *args)
+        value = self.parameter_manager.update_from_osc(address, *args)
         if value is None:
             return
         if self.control_session.ready.is_set():
@@ -131,29 +124,27 @@ class OscControlApp:
 
     def _apply_remote_parameter(self, parameter, value):
         self.osc_sender.send(self.osc_send_host, self.osc_send_port, parameter.path, value)
-        self.parameter_manager.values[parameter.path] = value
+        self.parameter_manager.set_value(parameter.path, value)
 
     def _update_oscquery_endpoints(self):
-        self.osc_advertisement.update_endpoints(self.parameters.values())
+        self.osc_advertisement.update_endpoints(self.parameter_manager.parameters.values())
 
     def _set_active_avatar(self: "OscControlApp", avatar_id):
-        if not isinstance(avatar_id, str) or not avatar_id or avatar_id == self.active_avatar:
+        if not isinstance(avatar_id, str) or not avatar_id or avatar_id == self.parameter_manager.active_avatar:
             return
         self.osc_query.invalidate()
-        previous_avatar = self.active_avatar
-        self.active_avatar = avatar_id
+        previous_avatar = self.parameter_manager.active_avatar
         self.avatar_var.set(avatar_id)
-        self.parameter_manager.values.clear()
         logger.info("Active avatar changed from %s to %s", previous_avatar, avatar_id)
         try:
-            parameters = load_shared_parameters(SHARED_PARAMETERS_FILE, avatar_id)
-            avatar_name = load_avatar_name(SHARED_PARAMETERS_FILE, avatar_id)
+            self.parameter_manager.activate_avatar(avatar_id)
         except (OSError, ValueError, json.JSONDecodeError) as error:
             logger.exception("Could not load shared parameters for avatar %s", avatar_id)
             self.status_var.set(f"Could not load saved parameters: {error}")
-            parameters = []
-            avatar_name = ""
+        parameters = list(self.parameter_manager.parameters.values())
+        avatar_name = self.parameter_manager.avatar_name
         self.avatar_name_var.set(avatar_name)
+        self._filter_available()
         self._replace_shared_parameters(parameters)
         if self.control_session.thread and self.control_session.thread.is_alive():
             if self.control_session.ready.is_set():
@@ -174,7 +165,7 @@ class OscControlApp:
     def _replace_shared_parameters(self: "OscControlApp", parameters):
         if self.editing_parameter_path is not None:
             self._cancel_parameter_edit()
-        self.parameters = {parameter.path: parameter for parameter in parameters}
+        self.parameter_manager.replace_parameters(parameters)
         self._update_oscquery_endpoints()
         self.registered_list.delete(*self.registered_list.get_children())
         for parameter in parameters:
@@ -215,15 +206,15 @@ class OscControlApp:
         self.registered_list.move(selected[0], "", new_index)
         self.registered_list.selection_set(selected[0])
         self.registered_list.focus(selected[0])
-        self.parameters = {path: self.parameters[path] for path in paths}
+        self.parameter_manager.reorder_parameters(paths)
         self._persist_current_shared_parameters()
         if self.control_session.thread and self.control_session.thread.is_alive():
             self.control_session.updates.put(
                 (
                     "replace_parameters",
-                    self.active_avatar,
-                    list(self.parameters.values()),
-                    self.avatar_name_var.get().strip() or self.active_avatar,
+                    self.parameter_manager.active_avatar,
+                    list(self.parameter_manager.parameters.values()),
+                    self.avatar_name_var.get().strip() or self.parameter_manager.active_avatar,
                 )
             )
         logger.info(
@@ -235,7 +226,6 @@ class OscControlApp:
         self._update_parameter_move_buttons()
 
     def _show_available(self: "OscControlApp", parameters, values=None, avatar_id=None):
-        self.available_parameters = list(parameters)
         if isinstance(avatar_id, str) and avatar_id:
             self._set_active_avatar(avatar_id)
         self.parameter_manager.update_from_oscquery(parameters, values)
@@ -248,20 +238,20 @@ class OscControlApp:
             self.status_var.set("No supported avatar parameters found in OSCQuery.")
         if (
             self.auto_connect
-            and self.active_avatar
-            and self.active_avatar != "Waiting for VRChat"
-            and self.parameters
+            and self.parameter_manager.active_avatar
+            and self.parameter_manager.active_avatar != WAITING_FOR_VRCHAT
+            and self.parameter_manager.parameters
             and not (self.control_session.thread and self.control_session.thread.is_alive())
         ):
             self.auto_connect = False
-            logger.info("Automatically starting a control session for avatar %s", self.active_avatar)
+            logger.info("Automatically starting a control session for avatar %s", self.parameter_manager.active_avatar)
             self.register_session()
 
     def _filter_available(self: "OscControlApp", *_args):
         selected = self.available_list.selection()
         selected_path = selected[0] if selected else None
         filtered = filter_oscquery_parameters(
-            self.available_parameters,
+            self.parameter_manager.available_parameters,
             self.parameter_filter_var.get(),
             self.excluded_parameter_paths,
         )
@@ -272,7 +262,7 @@ class OscControlApp:
             self.available_list.selection_set(selected_path)
             self.available_list.focus(selected_path)
         visible_parameters = filter_oscquery_parameters(
-            self.available_parameters, "", self.excluded_parameter_paths
+            self.parameter_manager.available_parameters, "", self.excluded_parameter_paths
         )
         self.parameter_count_var.set(f"{len(filtered)} of {len(visible_parameters)}")
 
@@ -308,7 +298,7 @@ class OscControlApp:
         path = selection[0]
         if path == self.editing_parameter_path:
             return
-        parameter = self.parameters.get(path)
+        parameter = self.parameter_manager.parameters.get(path)
         if parameter is None:
             return
         self.available_list.selection_remove(*self.available_list.selection())
@@ -402,16 +392,16 @@ class OscControlApp:
             messagebox.showerror("Invalid range", str(error))
             return
         editing_path = self.editing_parameter_path
-        if editing_path is not None and editing_path not in self.parameters:
+        if editing_path is not None and editing_path not in self.parameter_manager.parameters:
             messagebox.showerror("Parameter unavailable", "The selected parameter no longer exists.")
             self._cancel_parameter_edit()
             return
-        if path in self.parameters and path != editing_path:
+        if path in self.parameter_manager.parameters and path != editing_path:
             messagebox.showerror("Already added", "That OSC parameter is already registered.")
             return
         if any(
             item.path != editing_path and item.name.casefold() == name.casefold()
-            for item in self.parameters.values()
+            for item in self.parameter_manager.parameters.values()
         ):
             messagebox.showerror("Name already used", "Each shared name must be unique.")
             return
@@ -420,17 +410,12 @@ class OscControlApp:
             path=path, name=name, type=parameter_type, category=category or None, **options
         )
         if editing_path is None:
-            self.parameters[path] = parameter
+            self.parameter_manager.update_parameter(parameter)
             self.registered_list.insert(
                 "", END, iid=path, values=(name, path, parameter_type, category)
             )
         else:
-            original = self.parameters[editing_path]
-            self.parameters = {
-                parameter.path if key == editing_path else key:
-                parameter if key == editing_path else item
-                for key, item in self.parameters.items()
-            }
+            self.parameter_manager.update_parameter(parameter, editing_path)
             if editing_path == path:
                 self.registered_list.item(path, values=(name, path, parameter_type, category))
             else:
@@ -439,8 +424,6 @@ class OscControlApp:
                 self.registered_list.insert(
                     "", index, iid=path, values=(name, path, parameter_type, category)
                 )
-            if editing_path == path and original.type != parameter_type:
-                self.parameter_manager.values.pop(path, None)
         self._update_oscquery_endpoints()
         if category and category not in self.parameter_categories:
             self.parameter_categories.append(category)
@@ -461,53 +444,43 @@ class OscControlApp:
                 self.control_session.updates.put(
                     (
                         "replace_parameters",
-                        self.active_avatar,
-                        list(self.parameters.values()),
-                        self.avatar_name_var.get().strip() or self.active_avatar,
+                        self.parameter_manager.active_avatar,
+                        list(self.parameter_manager.parameters.values()),
+                        self.avatar_name_var.get().strip() or self.parameter_manager.active_avatar,
                     )
                 )
             self._cancel_parameter_edit()
         elif self.control_session.ready.is_set():
-            self.control_session.updates.put(("add_parameters", [parameter], self.active_avatar))
+            self.control_session.updates.put(("add_parameters", [parameter], self.parameter_manager.active_avatar))
         if editing_path is None:
             self.path_var.set("")
             self.custom_name_var.set("")
 
     def _persist_current_shared_parameters(self: "OscControlApp"):
-        if not self.active_avatar or self.active_avatar == "Waiting for VRChat":
+        if not self.parameter_manager.active_avatar or self.parameter_manager.active_avatar == WAITING_FOR_VRCHAT:
             return
         try:
-            save_shared_parameters(
-                SHARED_PARAMETERS_FILE,
-                self.active_avatar,
-                list(self.parameters.values()),
-                self.avatar_name_var.get(),
-            )
+            self.parameter_manager.save(self.avatar_name_var.get())
         except (OSError, ValueError, json.JSONDecodeError) as error:
-            logger.exception("Could not save shared parameters for avatar %s", self.active_avatar)
+            logger.exception("Could not save shared parameters for avatar %s", self.parameter_manager.active_avatar)
             self.status_var.set(f"Could not save shared parameters: {error}")
 
     def save_avatar_name(self: "OscControlApp"):
-        if not self.active_avatar or self.active_avatar == "Waiting for VRChat":
+        if not self.parameter_manager.active_avatar or self.parameter_manager.active_avatar == WAITING_FOR_VRCHAT:
             self.status_var.set("Wait for VRChat to detect an avatar before saving its name.")
             return
         avatar_name = self.avatar_name_var.get().strip()
         self.avatar_name_var.set(avatar_name)
         try:
-            save_shared_parameters(
-                SHARED_PARAMETERS_FILE,
-                self.active_avatar,
-                list(self.parameters.values()),
-                avatar_name,
-            )
+            self.parameter_manager.save(avatar_name)
         except (OSError, ValueError, json.JSONDecodeError) as error:
-            logger.exception("Could not save avatar name for %s", self.active_avatar)
+            logger.exception("Could not save avatar name for %s", self.parameter_manager.active_avatar)
             self.status_var.set(f"Could not save avatar name: {error}")
             return
-        logger.info("Saved avatar name %r for %s", avatar_name, self.active_avatar)
+        logger.info("Saved avatar name %r for %s", avatar_name, self.parameter_manager.active_avatar)
         if self.control_session.ready.is_set():
             self.control_session.updates.put(
-                ("set_avatar_name", avatar_name or self.active_avatar)
+                ("set_avatar_name", avatar_name or self.parameter_manager.active_avatar)
             )
         self.status_var.set("Avatar name saved.")
 
@@ -515,8 +488,8 @@ class OscControlApp:
         paths = list(self.registered_list.selection())
         if self.editing_parameter_path in paths:
             self._cancel_parameter_edit()
+        self.parameter_manager.remove_parameters(paths)
         for path in paths:
-            self.parameters.pop(path, None)
             self.registered_list.delete(path)
             logger.info("Removed shared parameter path=%r", path)
         if paths:
@@ -526,26 +499,28 @@ class OscControlApp:
                 self.control_session.updates.put(("remove_parameters", paths))
         self._update_parameter_move_buttons()
 
-    def _apply_vrcfury_parameter_remap(self, avatar_id, replacements, originals):
-        if avatar_id and self.active_avatar != avatar_id:
-            return
-        updated = []
-        changed = False
-        for parameter in self.parameters.values():
-            replacement = replacements.get(parameter.path)
-            if (
-                replacement is not None
-                and parameter == originals[parameter.path]
-                and replacement.path not in self.parameters
-            ):
-                updated.append(replacement)
-                changed = True
-            else:
-                updated.append(parameter)
-        if changed:
-            self._replace_shared_parameters(updated)
+    def _apply_vrcfury_parameter_remap(self, avatar_id, generation, replacements, originals):
+        if self.parameter_manager.apply_remap(avatar_id, generation, replacements, originals):
+            self._replace_shared_parameters(self.parameter_manager.parameters.values())
             self._persist_current_shared_parameters()
             self.status_var.set("Updated saved VRCFury parameter paths.")
+
+    def _queue_vrcfury_parameter_remap(self, avatar_id, generation, replacements, originals):
+        self.root.after(
+            0, lambda: self._apply_vrcfury_parameter_remap(avatar_id, generation, replacements, originals)
+        )
+
+    def _read_registration_state(self, parameters, fallback_avatar_id):
+        return self.parameter_manager.read_registration_state(
+            parameters, fallback_avatar_id, self.osc_query, self.oscquery_url,
+            self._queue_vrcfury_parameter_remap,
+        )
+
+    def _read_parameter_values(self, parameters, avatar_id=None, resolve_missing=True):
+        return self.parameter_manager.read_parameter_values(
+            parameters, avatar_id, resolve_missing, self.osc_query, self.oscquery_url,
+            self._queue_vrcfury_parameter_remap,
+        )
 
     def _report_ignored_parameters(self: "OscControlApp", parameters, avatar_id=None):
         if not parameters:
@@ -561,7 +536,7 @@ class OscControlApp:
         )
 
         def update_ui():
-            if avatar_id and self.active_avatar != avatar_id:
+            if avatar_id and self.parameter_manager.active_avatar != avatar_id:
                 return
             self.status_var.set(
                 f"Ignored unavailable avatar parameters (kept in saved list): {parameter_details}"
@@ -580,18 +555,13 @@ class OscControlApp:
             messagebox.showerror("Could not save settings", str(error))
             return
 
-        if not self.parameters:
+        if not self.parameter_manager.parameters:
             logger.warning("Session registration requested with no configured parameters")
             messagebox.showinfo("No parameters", "Add at least one parameter before creating a session.")
             return
         try:
-            save_shared_parameters(
-                SHARED_PARAMETERS_FILE,
-                self.active_avatar,
-                list(self.parameters.values()),
-                self.avatar_name_var.get(),
-            )
-            logger.info("Saved %s shared parameters for avatar %s", len(self.parameters), self.active_avatar)
+            self.parameter_manager.save(self.avatar_name_var.get())
+            logger.info("Saved %s shared parameters for avatar %s", len(self.parameter_manager.parameters), self.parameter_manager.active_avatar)
         except (OSError, ValueError, json.JSONDecodeError) as error:
             logger.exception("Could not save shared parameters")
             messagebox.showerror("Could not save parameters", str(error))
@@ -600,9 +570,9 @@ class OscControlApp:
             messagebox.showinfo("Session active", "A websocket session is already running.")
             return
         self.auto_connect = False
-        logger.info("Starting session registration for %s parameters", len(self.parameters))
-        parameters = list(self.parameters.values())
-        avatar_id = self.active_avatar
+        logger.info("Starting session registration for %s parameters", len(self.parameter_manager.parameters))
+        parameters = list(self.parameter_manager.parameters.values())
+        avatar_id = self.parameter_manager.active_avatar
         self.register_button.configure(state="disabled")
         self.share_link_var.set("")
         self.copy_button.configure(state="disabled")
@@ -659,6 +629,7 @@ class OscControlApp:
             read_parameter_values=lambda *args: self._read_parameter_values(*args),
             report_ignored_parameters=lambda *args: self._report_ignored_parameters(*args),
             get_parameter_values=lambda: self.parameter_manager.values,
+            read_avatar_name=lambda avatar_id: self.parameter_manager.load_avatar_name(avatar_id),
             apply_remote_parameter=lambda parameter, value: self._apply_remote_parameter(parameter, value),
             dispatch=lambda callback: self.root.after(0, callback),
             set_status=lambda message: self.status_var.set(message),
@@ -674,10 +645,8 @@ class OscControlApp:
         self.root.geometry("960x950")
         self.root.minsize(960, 950)
 
-        self.parameters = {}
         self.parameter_manager = ParameterManager()
         self.control_session = self._create_control_session()
-        self.available_parameters = []
         self.editing_parameter_path: str | None = None
         categories = settings.get("parameter_categories", [])
         if not isinstance(categories, list):
@@ -701,7 +670,6 @@ class OscControlApp:
         self.excluded_parameter_paths = {
             path for path in excluded_paths if isinstance(path, str)
         }
-        self.active_avatar = "Waiting for VRChat"
         self.oscquery_url = settings.get("oscquery_url")
         self.osc_send_host = settings.get("osc_send_host")
         self.osc_send_port = settings.get("osc_send_port")
@@ -726,7 +694,7 @@ class OscControlApp:
             on_status=lambda message: self.status_var.set(message),
         )
 
-        self.avatar_var = StringVar(value=self.active_avatar)
+        self.avatar_var = StringVar(value=self.parameter_manager.active_avatar)
         self.avatar_name_var = StringVar()
         self.status_var = StringVar(value="Starting VRChat OSC listener...")
         self.path_var = StringVar()
